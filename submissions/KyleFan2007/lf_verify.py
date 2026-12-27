@@ -1,7 +1,7 @@
 """Optional numerical checks and a synthetic wall-time benchmark.
 
 From the repository root, on a compute node after running this folder's build.sh:
-    python3 submissions/KyleFan2007/lf_verify.py [--stress] [--seed 123] [--fp64]
+    python3 submissions/KyleFan2007/lf_verify.py [--stress] [--seed 123] [--fp64 | --double-grid]
 Only imported by this command, never by the solver. No files or downloads needed
 beyond the submitted build and public starter repository.
 """
@@ -20,12 +20,14 @@ sys.dont_write_bytecode = True
 import numpy as np
 
 
-def load_solver(fp64):
+def load_solver(fp64, double_grid):
     # Resolve relative to this script, not the starter's root solution.py.
     path = Path(__file__).resolve().with_name("solution.py")
     entry = importlib.util.spec_from_file_location("lf_candidate", path)
     candidate = importlib.util.module_from_spec(entry)
     entry.loader.exec_module(candidate)
+    if double_grid:
+        return candidate.solve_double_grid
     return candidate.solve_fp64 if fp64 else candidate.solve
 
 
@@ -130,6 +132,13 @@ def normal_checks(solve, spec, legacy, root):
     for name, data in small_cases(spec):
         expected = legacy.solve(*data)
         verify(name, solve(*data), expected, spec)
+    # At tiny dt, individual updates can round to zero in float32 even
+    # when their cumulative effect is visible in the reference.
+    case = spec.CaseSpec("tiny_dt", 136, 32, 721, 729, 160, 8.4e-8, 61319)
+    data = spec.generate_inputs(case)
+    data[2][6:9, 6:9] = 0.0
+    data[2][7, 7] = 1.001
+    verify(case.name, solve(*data), numpy_reference(*data), spec)
     for i, (n, d, h, w, t, ps, ms, mode) in enumerate([
         (2304, 48, 127, 133, 5, 0.15, 0.4, "uniform"),
         (2304, 48, 128, 257, 12, 1.0, 0.5, "hotspot"),
@@ -137,6 +146,8 @@ def normal_checks(solve, spec, legacy, root):
         (4096, 64, 256, 331, 0, 1.0, 0.5, "uniform"),
         (4096, 64, 491, 517, 17, 1.0, 0.5, "hotspot"),
         (4099, 65, 177, 193, 7, 0.45, 1.2, "uniform"),
+        (257, 32, 721, 729, 13, 1.0, 0.5, "hotspot"),
+        (264, 40, 729, 724, 66, 1.0, 0.5, "uniform"),
     ]):
         c = spec.CaseSpec(f"numpy_{i}_{n}x{d}", n, d, h, w, t, 0.05, 20100+i,
                           scale_p=ps, scale_m=ms, collision_mode=mode)
@@ -212,7 +223,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stress", action="store_true",
                         help="also compare and time three synthetic workload suites")
-    parser.add_argument("--fp64", action="store_true",
+    variant = parser.add_mutually_exclusive_group()
+    variant.add_argument("--double-grid", action="store_true",
+                         help="keep the stencil in FP64 while retaining mixed attention")
+    variant.add_argument("--fp64", action="store_true",
                         help="check and time the dedicated solve_fp64 baseline")
     parser.add_argument("--seed", type=int, help="reproducible nonnegative stress seed")
     args = parser.parse_args()
@@ -224,7 +238,7 @@ def main():
     sys.path.append(str(root))
     import legacy_sim
     import spec
-    solve = load_solver(args.fp64)
+    solve = load_solver(args.fp64, args.double_grid)
     print(f"Testing {solve.__name__}", flush=True)
     normal_checks(solve, spec, legacy_sim, root)
     if args.stress:

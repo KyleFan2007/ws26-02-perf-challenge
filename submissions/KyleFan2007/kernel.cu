@@ -1,5 +1,6 @@
 #include "lf_mixed.cuh"
 #include "lf_stencil.cuh"
+#include "lf_float.cuh"
 #include <algorithm>
 #include <climits>
 #include <cstring>
@@ -93,11 +94,12 @@ struct Session {
     }
     // Stage disjoint stripes into the now-idle page-locked input buffer.
     // Overlap the CPU's conversion of one stripe with the following DMA.
-    int download(double *last,double *scratch,double *out,int cells) {
-        auto *packed=reinterpret_cast<float*>(scratch);
+    int download(double *last,float *packed,double *out,int cells) {
         auto *host=static_cast<float*>(wire.ptr);
-        to_wire<<<(cells-1)/256+1,256,0,compute>>>(last,packed,cells);
-        LF_CUDA(cudaGetLastError());
+        if(last) {
+            to_wire<<<(cells-1)/256+1,256,0,compute>>>(last,packed,cells);
+            LF_CUDA(cudaGetLastError());
+        }
         const int count=std::min(chunks,cells/262144);
         const int span=(cells-1)/count+1;
         for(int j=0;j<count;++j) {
@@ -117,13 +119,15 @@ struct Session {
                 out[first+k]=double(x);
             }
         }
+        if(overflow && !last) return int(cudaErrorInvalidValue);
         if(overflow) LF_CUDA(cudaMemcpyAsync(out,last,size_t(cells)*8,
                                               cudaMemcpyDeviceToHost,compute));
         return 0;
     }
     int launch(const double *p,const double *m,const double *grid,const int64_t *xy,
                int n,int d,int h,int w,int steps,double dt,
-               double *output,double *energy,bool fast) {
+               double *output,double *energy,int mode) {
+        const bool fast=mode!=0;
         const int cells=h*w;
         const size_t np=size_t(n)*d, nm=size_t(d)*d;
         const size_t nf=np+nm;
@@ -132,6 +136,11 @@ struct Session {
         const bool short_horizon=dt>=0 && dt<=0.25 && dt*steps<=10.0;
         const bool consider_mixed=fast && short_horizon && lf_mixed::supported(n,d);
         const bool consider_pack=fast && short_horizon && cells>=65536 && dt>0 && steps>0;
+        // Very small dt can round an entire update to zero in FP32.
+        // Keep FP64 for long horizons, densely deposited or unbounded fields.
+        const bool consider_float=mode==1 && consider_pack && cells>=524288
+            && steps>=8 && steps<=160 && dt>=0.025 && dt<=0.125
+            && d<=160 && n<=cells/32;
         int rc;
         if((rc=init()) || (rc=features.reserve((nf+size_t(n))*8+size_t(n)*4))
            || (rc=fields.reserve(grid_bytes*2)) || (rc=staging.reserve(wire_bytes))
@@ -147,7 +156,7 @@ struct Session {
         double p2=0.0,m2=0.0;
         int bad=0;
         // Scan while staging, to identify high scale or near-uniform inputs.
-        if(consider_mixed) {
+        if(consider_mixed || consider_float) {
             #pragma omp parallel for simd if(np>65536) num_threads(4) reduction(+:p2) reduction(|:bad)
             for(long long i=0;i<(long long)np;++i) {
                 const double x=p[i];host[i]=x;
@@ -185,14 +194,15 @@ struct Session {
         LF_CUDA(cudaEventRecord(energy_ready,compute));
 
         // Pack bounded grid data while attention runs. Convert back before
-        // any deposits so grid updates and the stencil always consume FP64.
-        int wide=0;
+        // depositing particle energies so collisions accumulate in FP64.
+        int wide=0, outside=0;
         if(consider_pack) {
             auto *pack=static_cast<float*>(wire.ptr);
-            #pragma omp parallel for simd if(cells>131072) num_threads(4) reduction(|:wide)
+            #pragma omp parallel for simd if(cells>131072) num_threads(4) reduction(|:wide,outside)
             for(int i=0;i<cells;++i) {
                 double x=grid[i];
                 wide|=int(!(std::abs(x)<=2.0));
+                outside|=int(!(std::abs(x)<=1.6));
                 pack[i]=float(x);
             }
         }
@@ -211,13 +221,27 @@ struct Session {
         LF_CUDA(cudaMemcpyAsync(energy,e,8*size_t(n),cudaMemcpyDeviceToHost,transfer));
         deposit<<<(n-1)/256+1,256,0,compute>>>(ix,e,a,n);
         LF_CUDA(cudaGetLastError());
+        // At long horizons avoid large, dense deposits, where repeated
+        // FP32 rounding on a high plateau can accumulate coherently.
+        const bool low_load = steps<=96 || (np<=size_t(cells)/4 && p2<=0.5*cells);
+        if(consider_float && low_load && !bad && !outside && !sensitive) {
+            // Two float grids fit in one idle double buffer. Keep the
+            // FP64 post-deposit field intact until the conversion finishes.
+            auto *src=reinterpret_cast<float*>(b);
+            auto *dst=src+cells;
+            to_wire<<<(cells-1)/256+1,256,0,compute>>>(a,src,cells);
+            LF_CUDA(cudaGetLastError());
+            rc=lf_float_stencil(src,dst,h,w,steps,dt,compute);
+            if(rc) return rc;
+            return download(nullptr,(steps&1)?dst:src,output,cells);
+        }
         if(steps && dt!=0) {
             rc=lf_stencil(a,b,h,w,steps,dt,compute,fast);
             if(rc) return rc;
         }
         double *last=(dt!=0 && (steps&1)) ? b : a;
         if(consider_pack && !wide && cells>=524288)
-            return download(last,last==a?b:a,output,cells);
+            return download(last,reinterpret_cast<float*>(last==a?b:a),output,cells);
         LF_CUDA(cudaMemcpyAsync(output,last,grid_bytes,cudaMemcpyDeviceToHost,compute));
         return 0;
     }
@@ -231,7 +255,7 @@ extern "C" int lf_solve(const double *p,const double *m,const double *grid,
        1LL*h*w>INT_MAX-128 || 1LL*d*(n+0LL+d)>INT_MAX ||
        (h+7)/8>65535) return int(cudaErrorInvalidValue);
     static thread_local Session session;
-    int rc=session.launch(p,m,grid,xy,n,d,h,w,steps,dt,output,energy,fast!=0);
+    int rc=session.launch(p,m,grid,xy,n,d,h,w,steps,dt,output,energy,fast);
     // Ensure no asynchronous operation outlives borrowed NumPy buffers,
     // even when a later enqueue fails.
     int a=session.compute ? int(cudaStreamSynchronize(session.compute)) : 0;

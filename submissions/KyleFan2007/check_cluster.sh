@@ -24,4 +24,5 @@ nvidia-smi --query-gpu=name,pci.bus_id,power.limit --format=csv
 seed="${1:-192741}"
 python3 eval.py --solution "$dir/solution.py" --suite public --trials 5
 python3 "$dir/lf_verify.py" --stress --seed "$seed"
+python3 "$dir/lf_verify.py" --stress --seed "$seed" --double-grid
 python3 "$dir/lf_verify.py" --stress --seed "$seed" --fp64

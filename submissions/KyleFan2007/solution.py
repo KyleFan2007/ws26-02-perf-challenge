@@ -43,3 +43,8 @@ def solve(P, M, grid, coords, steps, dt):
 def solve_fp64(P, M, grid, coords, steps, dt):
     """Control for diagnostics, using FP64 wire, GEMMs and libdevice."""
     return _call(P, M, grid, coords, steps, dt, False)
+
+
+def solve_double_grid(P, M, grid, coords, steps, dt):
+    """Use the mixed attention path but retain FP64 stencil arithmetic."""
+    return _call(P, M, grid, coords, steps, dt, 2)

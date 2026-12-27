@@ -1,41 +1,45 @@
-# KyleFan2007 — Operation LegacyFlow
+# KyleFan2007 — LegacyFlow CUDA candidate
 
-## Stack
-- `pytorch/2.6-cu124`
-- `cuda/12.4`
-- Tesla V100 PCIe 32 GB (sm_70), 4 vCPUs
+This branch targets a Tesla V100 PCIe (sm_70), 4 vCPUs, PyTorch 2.6 with CUDA 12.4 and cuBLAS. The optimized path is experimental. A real nvcc build and V100 validation are pending.
 
-## Approach
-- Replace the scalar four-loop score calculation with two FP64 GEMMs. Compute row-wise stable softmax, weighted features, and squared L2 energy with CUDA PyTorch.
-- Use `index_add_` on flattened grid indices so that duplicate particle coordinates accumulate.
-- Fuse one periodic five-point reaction-diffusion step into a native FP64 CUDA kernel, with one thread per cell and two device buffers. Launch successive steps in the current PyTorch CUDA stream, without per-step explicit host synchronization.
-- Keep intermediates on the device and return both required NumPy float64 arrays. No hardcoded workload shapes, output caching, or external downloads.
+## Public results and verification status
 
-## Public results
+The previous implementation at `6729f1c` passed all four public references on a V100 PCIe. Its separate seven-run comparison measured a median of 3.164 ms on `public_bench`, including transfers and synchronization. That measurement belongs only to the previous PyTorch plus single-step CUDA implementation. There is no GPU time or leaderboard result for this candidate yet.
 
-Independent validation on one Tesla V100 PCIe 32 GB, using the four supplied public references and the repository's `spec.check_accuracy`:
+Development checks for this revision used host-side models.
 
-| Case | Status | Max abs. error | Max rel. error | Median wall time |
-|---|---|---:|---:|---:|
-| smoke | PASS | 7.11e-15 | 8.65e-16 | 0.372 ms |
-| public_small | PASS | 2.84e-14 | 1.53e-13 | 0.462 ms |
-| public_medium | PASS | 1.14e-13 | 5.82e-13 | 0.602 ms |
-| public_bench | PASS | 1.14e-13 | 3.08e-12 | 3.164 ms |
+- The FP64 attention and approximate grid model passed all four public references and 112 synthetic cancellation tests. An independent simulation of the three-step tile passed 88 cases, including odd widths, periodic boundaries and remainder steps.
+- Nine synthetic attention tests covered different scales, collisions and large matrices. The largest elementwise error in the combined host model was 0.0553 times the allowed tolerance. This model substitutes host matrix multiplication for cuBLAS. Tensor Core rounding may differ.
+- A separate CPU comparison of the update function at 2048 by 2048 over 160 steps reached 0.0112 times the tolerance with both grid transfers rounded to FP32.
+- Clang parsed the host and sm_70 CUDA paths with mock declarations. A temporary host test checked the Python/C ABI and output lifetime. Neither check builds or executes the GPU kernels.
 
-Timings are medians of seven fresh-seeded runs per workload (after warmup), including host-device transfers and CUDA synchronization, from a separate comparison harness. The corresponding PyTorch-only public_bench median was 5.932 ms (1.88x overall speedup). This is a public-suite experiment, not the official leaderboard score or an `eval.py --suite public --trials 5` result for the fused build.
+## Where the work goes
 
-Additional reference checks passed for duplicate coordinates, zero/odd/even steps, 2x2 periodic grids, non-square grids, and single-particle/single-feature inputs.
+1. **Attention.** Use cuBLAS for the projection and work on row slabs. For sufficiently large aligned inputs at moderate scale, split features and projected queries into half-precision leading terms and residuals. A Tensor Core GEMM estimates logits using the leading product and both first-order corrections. Recompute every logit within 6.5 of its row maximum in FP64, including its weighted numerator. SGEMM accumulates the other contributions. Both portions share a double-precision normalization factor.
+2. **Accuracy safeguards.** Eight warps split a flagged row and merge their online softmax states in FP64. A large tail, a flat distribution, too many important terms or low energy can trigger that path. Other sizes and scales use FP64 slabs. Small problems, large magnitudes and strongly negative deposit sites can trigger scalar-order score evaluation to limit cancellation. These tests are heuristics. Adversarial inputs and differences in reduction order remain risks.
+3. **Repeated coordinates.** Warp matching combines contributions for each distinct target before an FP64 atomic add. Contributions from other warps still accumulate.
+4. **Diffusion.** Each thread keeps a 2 by 2 patch. A 64 by 32 tile exchanges neighbors in shared memory for three time steps and writes only its valid interior. Paired accesses require alignment. A single-step kernel covers small grids and remaining iterations. An odd Chebyshev polynomial uses two independent FP64 FMA chains for the reaction on [-1.6, 1.6]. Larger values use sin and tanh. Long integrations and nonstandard time increments use the single-step library-function path.
+5. **Transfers.** Nonblocking streams overlap the field upload with attention. Short stable runs with bounded input grids can send FP32 grid values over PCIe and recover FP64 before depositing energy. Large results can travel back in FP32 stripes while the CPU expands earlier stripes into fresh float64 arrays. Interior grid updates stay FP64. The native context reuses scratch allocations and stream resources. Every invocation reads new inputs and synchronizes both streams before returning.
 
-## Reproduction
+## Reproduce on the cluster
 
-On a compute node, load the modules listed in `modules.txt`. From the repository root:
+Run the following from this branch's repository root on the Slurm head node. The job requests one V100 PCIe for at most five minutes and writes `legacyflow-<jobid>.out`.
 
 ```bash
-python3 eval.py --solution submissions/KyleFan2007/solution.py --suite public --trials 5
+sbatch submissions/KyleFan2007/check_cluster.sh
 ```
 
-The evaluator runs the included `build.sh` to compile the shared library. No binaries are committed.
+Alternatively, inside an allocated GPU shell with the modules from `modules.txt` loaded, run these commands from the repository root.
 
-## AI usage
+```bash
+dir=submissions/KyleFan2007
+python3 eval.py --solution "$dir/solution.py" --suite public --trials 5
+python3 "$dir/lf_verify.py" --stress --seed 192741
+python3 "$dir/lf_verify.py" --stress --seed 192741 --fp64
+```
 
-ChatGPT assisted with algorithm explanations, code implementation, debugging, and independent V100 benchmarking during the training exercise.
+The evaluator runs `build.sh` before importing the solver. The standalone verifier checks public references, small legacy cases, cancellation, collisions, odd shapes and NumPy comparisons. Its optional stress test reads representative sizes from the public story in the repository. It uses fresh synthetic inputs, checks both outputs against PyTorch FP64 and reports the median of three sums after a separate warmup. Neither the verifier nor the story data are imported by the solver. The `--fp64` control disables mixed attention, compressed grid transfers and approximate reaction evaluation. It uses this revision's native code, so it differs from the previous PyTorch implementation.
+
+## AI assistance
+
+ChatGPT and Codex assisted with design, implementation, numerical modeling, edge-case checks and documentation.
